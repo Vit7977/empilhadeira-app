@@ -20,6 +20,9 @@ import {
   verificarConexao,
   pararEmpilhadeira,
   baixarGarfo,
+  ligarAutonomo,
+  ligarManual,
+  monitorarRespostas,
 } from "../joystick.ble.js";
 
 // Paleta (troque aqui para mudar o visual inteiro)
@@ -125,6 +128,12 @@ export default function Joystick({ navigation }) {
   const dispositivoRef = useRef(null); // id do ESP32 conectado
   const enviandoRef = useRef(false); // evita acumular envios se o Bluetooth atrasar
   const [conexao, setConexao] = useState("procurando");
+
+  // Modo da empilhadeira: false = MANUAL (app), true = AUTÔNOMO (segue a linha)
+  const [modoAuto, setModoAuto] = useState(false);
+  const [mensagemAuto, setMensagemAuto] = useState("");
+  const modoAutoRef = useRef(false);
+  modoAutoRef.current = modoAuto;
 
   const joystickRef = useRef(null);
   const sliderRef = useRef(null);
@@ -308,6 +317,15 @@ export default function Joystick({ navigation }) {
     const id = dispositivoRef.current;
     if (!ble || !id || enviandoRef.current) return;
 
+    // No autônomo, mexer no joystick/slider devolve o controle ao app (o ESP32 faz o mesmo)
+    if (
+      modoAutoRef.current &&
+      (Math.abs(x) >= 0.08 || Math.abs(y) >= 0.08 || Math.abs(e) >= 0.15)
+    ) {
+      setModoAuto(false);
+      setMensagemAuto("");
+    }
+
     enviandoRef.current = true;
     const sx = INVERTER_X ? -1 : 1;
     const sy = INVERTER_Y ? -1 : 1;
@@ -320,6 +338,9 @@ export default function Joystick({ navigation }) {
 
   // Parada de emergência: para rodas e garfo e já manda o comando, sem esperar o próximo ciclo
   const parar = () => {
+    setModoAuto(false);
+    setMensagemAuto("");
+
     // Dedos que ainda estão na tela continuam em "vistos": não retomam
     // o joystick/slider até serem levantados e tocados de novo
     toques.current = {
@@ -337,6 +358,24 @@ export default function Joystick({ navigation }) {
     const id = dispositivoRef.current;
     if (ble && id) {
       pararEmpilhadeira(ble, id);
+    }
+  };
+
+  // Botão MANUAL / AUTO
+  const alternarModo = () => {
+    const ble = bleRef.current;
+    const id = dispositivoRef.current;
+    if (!ble || !id) return;
+
+    if (modoAuto) {
+      setModoAuto(false);
+      setMensagemAuto("");
+      ligarManual(ble, id).catch(() => {});
+    } else {
+      soltarTudo(); // joystick e slider no centro para não cancelar o autônomo
+      setModoAuto(true);
+      setMensagemAuto("iniciando...");
+      ligarAutonomo(ble, id).catch(() => {});
     }
   };
 
@@ -367,6 +406,7 @@ export default function Joystick({ navigation }) {
     let ativo = true;
     let timer = null;
     let assinaturaDesconexao = null;
+    let assinaturaRespostas = null;
 
     const tentarDeNovo = (estado, espera) => {
       if (!ativo) return;
@@ -414,8 +454,24 @@ export default function Joystick({ navigation }) {
         dispositivoRef.current = id;
         setConexao("conectado");
 
+        // Mensagens do ESP32: acompanha o modo e as etapas do autônomo
+        assinaturaRespostas = monitorarRespostas(ble, id, (texto) => {
+          if (!ativo) return;
+          if (texto.startsWith("MODO MANUAL")) {
+            setModoAuto(false);
+            setMensagemAuto("");
+          } else if (texto.startsWith("AUTO:")) {
+            setModoAuto(true);
+            setMensagemAuto(texto.slice(5).trim());
+          } else if (texto.startsWith("Conectado! Modo AUTONOMO")) {
+            setModoAuto(true);
+          }
+        });
+
         assinaturaDesconexao = ble.onDeviceDisconnected(id, () => {
           assinaturaDesconexao?.remove();
+          assinaturaRespostas?.remove();
+          assinaturaRespostas = null;
           dispositivoRef.current = null;
           soltarTudo();
           tentarDeNovo("desconectado", 1000);
@@ -437,6 +493,7 @@ export default function Joystick({ navigation }) {
       clearInterval(envioTimer);
       clearTimeout(timer);
       assinaturaDesconexao?.remove();
+      assinaturaRespostas?.remove();
       ble.stopDeviceScan();
 
       // Manda parar os motores e só então desconecta
@@ -555,6 +612,27 @@ export default function Joystick({ navigation }) {
         </View>
 
         <Pressable
+          onPress={alternarModo}
+          disabled={conexao !== "conectado"}
+          hitSlop={8}
+          style={({ pressed }) => [
+            styles.botaoModo,
+            modoAuto && styles.botaoModoAuto,
+            conexao !== "conectado" && { opacity: 0.4 },
+            pressed && { transform: [{ scale: 0.96 }] },
+          ]}
+        >
+          <Ionicons
+            name={modoAuto ? "git-branch" : "game-controller"}
+            size={18}
+            color={modoAuto ? "#3a2c00" : CORES.texto}
+          />
+          <Text style={[styles.botaoModoTexto, modoAuto && { color: "#3a2c00" }]}>
+            {modoAuto ? "AUTO" : "MANUAL"}
+          </Text>
+        </Pressable>
+
+        <Pressable
           ref={pararRef}
           onLayout={() => medir("parar", pararRef)}
           onPressIn={parar}
@@ -571,6 +649,24 @@ export default function Joystick({ navigation }) {
           <Text style={styles.pararTexto}>PARAR</Text>
         </Pressable>
       </View>
+
+      {/* ============================
+          ETAPA DO MODO AUTÔNOMO
+      ============================ */}
+      {modoAuto && (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.faixaAuto,
+            { marginLeft: insets.left + 12, marginRight: insets.right + 12 },
+          ]}
+        >
+          <Ionicons name="git-branch" size={16} color={CORES.destaque} />
+          <Text style={styles.faixaAutoTexto} numberOfLines={1}>
+            Modo autônomo: {mensagemAuto || "em andamento"}
+          </Text>
+        </View>
+      )}
 
       {/* ============================
           AVISO: VIRE O CELULAR
@@ -965,6 +1061,48 @@ const styles = StyleSheet.create({
   },
 
   statusTexto: {
+    color: CORES.texto,
+    fontSize: 13,
+    flexShrink: 1,
+  },
+
+  botaoModo: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 44,
+    paddingHorizontal: 14,
+    borderRadius: 22,
+    borderWidth: 1.5,
+    borderColor: CORES.destaque,
+    backgroundColor: CORES.painel,
+  },
+
+  botaoModoAuto: {
+    backgroundColor: CORES.destaque,
+  },
+
+  botaoModoTexto: {
+    color: CORES.texto,
+    fontSize: 14,
+    fontWeight: "bold",
+    letterSpacing: 1,
+  },
+
+  faixaAuto: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: CORES.painel,
+    borderWidth: 1,
+    borderColor: CORES.destaque,
+    borderRadius: 12,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    marginBottom: 6,
+  },
+
+  faixaAutoTexto: {
     color: CORES.texto,
     fontSize: 13,
     flexShrink: 1,

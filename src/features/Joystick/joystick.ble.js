@@ -1,7 +1,6 @@
-
 import { PermissionsAndroid, Platform } from "react-native";
 import { BleManager } from "react-native-ble-plx";
-import { encode } from "base-64";
+import { encode, decode } from "base-64";
 
 // ========================================
 // CONFIGURAÇÕES BLE DO ESP32-C3
@@ -268,6 +267,37 @@ export const pararEmpilhadeira = async (ble, id) => {
 
 export const baixarGarfo = async (ble, id) => {
   return enviarComando(ble, id, "BASE");
+};
+
+// ========================================
+// MODO: MANUAL / AUTÔNOMO
+// ========================================
+// AUTO   = segue a linha, pega a carga, gira 180° e volta para a origem
+// MANUAL = controle pelo app
+
+export const ligarAutonomo = async (ble, id) => enviarComando(ble, id, "AUTO");
+export const ligarManual   = async (ble, id) => enviarComando(ble, id, "MANUAL");
+
+// ========================================
+// RECEBER MENSAGENS DO ESP32
+// ========================================
+// Chama `aoReceber(texto)` a cada mensagem que o ESP32 envia.
+// Retorna a assinatura: chame `.remove()` para parar de ouvir.
+
+export const monitorarRespostas = (ble, id, aoReceber) => {
+  return ble.monitorCharacteristicForDevice(
+    id,
+    BLE_SERVICO,
+    BLE_RESPOSTA,
+    (erro, caracteristica) => {
+      if (erro || !caracteristica?.value) return;
+      try {
+        aoReceber(decode(caracteristica.value));
+      } catch (e) {
+        console.log("Erro ao ler resposta:", e);
+      }
+    }
+  );
 };
 
 // ========================================
